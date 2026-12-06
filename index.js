@@ -6,7 +6,7 @@
     // 0. 全局配置区
     // ===========================
     const SCRIPT_NAME = "头像框管理"; 
-    const SCRIPT_VERSION = '3.0.2';
+    const SCRIPT_VERSION = '3.1.0';
     const STYLE_ID = 'native-avatar-frame-style'; 
     const APPLIED_STYLE_ID = 'st-avatar-frame-applied-css';
     const MENU_BTN_ID = 'st-avatar-frame-ext-btn';
@@ -808,6 +808,121 @@
     // ===========================
     // 2. 核心 CSS 注入逻辑
     // ===========================
+    let themeImageReplacement = null;
+    let themeImageObserver = null;
+
+    function cssImageUrl(src) {
+        return `url("${String(src).replace(/[\\"\n\r\f]/g, char => `\\${char.codePointAt(0).toString(16)} `)}")`;
+    }
+
+    function normalizeImageUrl(src, base) {
+        try {
+            if (!src || src.startsWith('#')) return null;
+            const url = new URL(src, base);
+            if (/^(?:https?:|blob:)$/.test(url.protocol) || /^data:image\//i.test(url.href)) return url.href;
+        } catch (error) {}
+        return null;
+    }
+
+    function mapCssImageUrls(value, base, visit) {
+        // Skip comments and strings outside url(), and keep gradients and other layers intact.
+        const tokens = /\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|(?<![\w-])url\(\s*(?:"((?:\\[\s\S]|[^"\\])*)"|'((?:\\[\s\S]|[^'\\])*)'|((?:\\[\s\S]|[^\s\\)"'])*))\s*\)/gi;
+        return value.replace(tokens, (token, doubleQuoted, singleQuoted, unquoted) => {
+            const raw = doubleQuoted ?? singleQuoted ?? unquoted;
+            if (raw === undefined) return token;
+            const decoded = raw.replace(/\\(?:([0-9a-f]{1,6})[\t\n\f\r ]?|(\r\n|[\s\S]))/gi, (_, hex, char) => {
+                if (!hex) return /^[\r\n\f]/.test(char) ? '' : char;
+                const code = parseInt(hex, 16);
+                return code && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? String.fromCodePoint(code) : '\ufffd';
+            });
+            const url = normalizeImageUrl(decoded, base);
+            return (url && visit(url)) || token;
+        });
+    }
+
+    function getThemeImageCatalog() {
+        const sources = [...document.querySelectorAll('style#custom-style, link[rel~="stylesheet"][href*="/themes/"]')];
+        const images = new Map();
+        const sheets = new Set();
+        let unreadable = false;
+        const scanRules = (rules, base) => {
+            for (const rule of rules) {
+                if (rule.type === 3) scanSheet(rule.styleSheet);
+                if (rule.cssRules) scanRules(rule.cssRules, base);
+                const style = rule.style;
+                if (!style) continue;
+                for (const property of Array.from(style)) {
+                    if (!/^(?:--|background|content$|(?:-webkit-)?mask|border-image|list-style)/.test(property)) continue;
+                    const patch = themeImageReplacement?.patches.find(item => item.style === style && item.property === property);
+                    const value = patch?.value ?? style.getPropertyValue(property);
+                    const priority = style.getPropertyPriority(property);
+                    const declaration = { style, property, value, priority, base };
+                    mapCssImageUrls(value, base, url => {
+                        if (!images.has(url)) images.set(url, new Set());
+                        images.get(url).add(declaration);
+                    });
+                }
+            }
+        };
+        const scanSheet = sheet => {
+            if (!sheet || sheet.disabled || sheets.has(sheet)) return;
+            sheets.add(sheet);
+            let rules;
+            try { rules = sheet.cssRules; } catch (error) { unreadable = true; return; }
+            scanRules(rules, sheet.href || document.baseURI);
+        };
+        sources.forEach(node => scanSheet(node.sheet));
+        return { images, unreadable };
+    }
+
+    function clearThemeImageReplacement() {
+        themeImageObserver?.disconnect();
+        themeImageObserver = null;
+        if (!themeImageReplacement) return false;
+        for (const { style, property, value, priority, appliedValue } of themeImageReplacement.patches) {
+            if (style.getPropertyValue(property) === appliedValue && style.getPropertyPriority(property) === priority) {
+                style.setProperty(property, value, priority);
+            }
+        }
+        themeImageReplacement = null;
+        const appliedStyle = document.getElementById(APPLIED_STYLE_ID);
+        if (appliedStyle?.sheet) appliedStyle.sheet.disabled = false;
+        return true;
+    }
+
+    function replaceThemeImage(original, replacement, declarations) {
+        const patches = [];
+        for (const item of declarations) {
+            const { style, property, value, priority, base } = item;
+            const nextValue = mapCssImageUrls(value, base, url => url === original ? cssImageUrl(replacement) : null);
+            style.setProperty(property, nextValue, priority);
+            const appliedValue = style.getPropertyValue(property);
+            if (appliedValue !== value) patches.push({ ...item, appliedValue });
+        }
+        if (!patches.length) return false;
+        themeImageReplacement = { themeId: getCurrentThemeSnapshot().id, original, replacement, patches };
+        const appliedStyle = document.getElementById(APPLIED_STYLE_ID);
+        if (appliedStyle?.sheet) appliedStyle.sheet.disabled = true;
+        const sourceSelector = 'style#custom-style, link[rel~="stylesheet"][href*="/themes/"]';
+        const isThemeSource = node => node.nodeType === 1 && node.matches(sourceSelector);
+        themeImageObserver = new MutationObserver(records => {
+            const themeChanged = records.some(record => {
+                const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+                return isThemeSource(target) ||
+                    (record.type === 'attributes' && record.attributeName === 'href' && /\/themes\//.test(record.oldValue || '')) ||
+                    [...record.addedNodes, ...record.removedNodes].some(isThemeSource);
+            });
+            if (themeChanged && clearThemeImageReplacement()) {
+                window.dispatchEvent(new Event('afm-theme-image-restored'));
+            }
+        });
+        themeImageObserver.observe(document.head, {
+            subtree: true, childList: true, characterData: true, attributes: true,
+            attributeOldValue: true, attributeFilter: ['href', 'disabled', 'media']
+        });
+        return true;
+    }
+
     async function applyInjectedCSS(sourceData = null) {
         const data = normalizeFrameData(sourceData || await DataManager.load());
         $(`#${APPLIED_STYLE_ID}`).remove();
@@ -817,7 +932,6 @@
         const c = data.charSettings;
         const pseudo = data.pseudoTarget || 'after';
 
-        const cssUrl = (src) => `url("${String(src || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')}")`;
         const getRule = (settings) => `
             content: "";
             background-size: contain !important;
@@ -832,11 +946,11 @@
             z-index: 10 !important;
         `;
 
-        if (data.activeUserSrc) css += `\n.mes[is_user="true"] .avatar::${pseudo} { background-image: ${cssUrl(data.activeUserSrc)} !important; ${getRule(u)} }`;
+        if (data.activeUserSrc) css += `\n.mes[is_user="true"] .avatar::${pseudo} { background-image: ${cssImageUrl(data.activeUserSrc)} !important; ${getRule(u)} }`;
         // Via 浏览器的 WebView 对 :not([attr=...]) + 伪元素组合选择器兼容性较差，
         // 会导致整条 char 规则失效；拆成多条简单选择器，并保留原版的精确选择器作为第一条。
         if (data.activeCharSrc) {
-            const charRule = `background-image: ${cssUrl(data.activeCharSrc)} !important; ${getRule(c)}`;
+            const charRule = `background-image: ${cssImageUrl(data.activeCharSrc)} !important; ${getRule(c)}`;
             css += `
 .mes[is_user="false"] .avatar::${pseudo} { ${charRule} }`;
             css += `
@@ -845,7 +959,13 @@
 .mes:not([is_user]) .avatar::${pseudo} { ${charRule} }`;
         }
 
-        if (css) $('head').append(`<style id="${APPLIED_STYLE_ID}">${css}</style>`);
+        if (css) {
+            const style = document.createElement('style');
+            style.id = APPLIED_STYLE_ID;
+            style.textContent = css;
+            document.head.appendChild(style);
+            if (themeImageReplacement && style.sheet) style.sheet.disabled = true;
+        }
     }
 
     let lastThemeBindingId = null;
@@ -895,6 +1015,9 @@
         const scheduleSync = () => {
             const expectedTheme = getCurrentThemeSnapshot();
             const expectedThemeId = expectedTheme.id;
+            if (themeImageReplacement && expectedThemeId !== themeImageReplacement.themeId && clearThemeImageReplacement()) {
+                window.dispatchEvent(new Event('afm-theme-image-restored'));
+            }
             if (!expectedThemeId || !expectedTheme.detected) return;
             $('.nsk-current-theme strong').text(expectedTheme.name || expectedThemeId);
             if (!themeBindingWatcherInitialized) {
@@ -1075,7 +1198,8 @@
                 if (!response.ok) throw moduleError;
                 const source = await response.text();
                 try {
-                    new Function(`${source}\n//# sourceURL=${cacheBustedUrl.href}`)();
+                    const fallbackSource = source.replace(/^export \{ disableAvatarFrameManager \};$/m, '');
+                    new Function(`${fallbackSource}\n//# sourceURL=${cacheBustedUrl.href}`)();
                 } catch (evaluationError) {
                     throw new Error(`${moduleError.message}；备用加载失败：${evaluationError.message || evaluationError}`);
                 }
@@ -1236,7 +1360,7 @@
                 display: flex; border-bottom: 1px solid rgba(0,0,0,0.05); padding: 0 10px; flex-shrink: 0;
             }
             .nsk-tab {
-                flex: 1; text-align: center; padding: 12px; cursor: pointer;
+                flex: 1; text-align: center; padding: 12px 3px; cursor: pointer;
                 opacity: 0.6; transition: 0.2s; border-bottom: 3px solid transparent;
                 font-size: 0.95em; font-weight: 500;
             }
@@ -1412,6 +1536,13 @@
             .afm-storage-status span { margin-top: 2px; font-size: 0.78em; opacity: 0.68; overflow-wrap: anywhere; }
 
             /* 设置面板 */
+            .afm-theme-image-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(74px, 1fr)); gap: 8px; }
+            .afm-theme-image-choice { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; padding: 5px; border: 1px solid currentColor; border-radius: 7px; background: transparent; color: inherit; cursor: pointer; }
+            .afm-theme-image-choice[aria-pressed="true"] { border-color: var(--SmartThemeQuoteColor); outline: 2px solid var(--SmartThemeQuoteColor); }
+            .afm-theme-image-choice img, .afm-theme-frame-preview { width: 58px; height: 58px; object-fit: contain; }
+            .afm-theme-image-choice span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.78em; }
+            .afm-theme-frame-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+            .afm-theme-frame-controls select { flex: 1; min-width: 0; }
             .afm-settings-container { padding: 10px 5px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 20px; }
             .afm-setting-group { background: rgba(255,255,255,0.4); padding: 15px; border-radius: 12px; border: 1px solid rgba(0,0,0,0.05); }
             .afm-setting-header { 
@@ -1727,6 +1858,7 @@
             char: { sort: 'order', group: 'all', search: '', page: 0 }
         };
 
+        const openImageTab = !!themeImageReplacement;
         const popupHTML = `
             <div class="nsk-overlay ${isDarkMode ? 'afm-dark-mode' : ''}">
                 <div class="nsk-box">
@@ -1743,14 +1875,15 @@
                     </div>
 
                     <div class="nsk-tabs">
-                        <div class="nsk-tab active" data-target="view-frames"><i class="fa-solid fa-image"></i> 列表</div>
+                        <div class="nsk-tab ${openImageTab ? '' : 'active'}" data-target="view-frames"><i class="fa-solid fa-image"></i> 按类名</div>
+                        <div class="nsk-tab ${openImageTab ? 'active' : ''}" data-target="view-theme-images"><i class="fa-solid fa-images"></i> 按图片</div>
                         <div class="nsk-tab" data-target="view-presets"><i class="fa-solid fa-box-archive"></i> 预设</div>
                         <div class="nsk-tab" data-target="view-settings"><i class="fa-solid fa-sliders"></i> 设置</div>
                     </div>
 
                     <div class="nsk-content">
                         <!-- Panel 1: 列表视图 -->
-                        <div class="nsk-panel active" id="view-frames">
+                        <div class="nsk-panel ${openImageTab ? '' : 'active'}" id="view-frames">
                             <div class="afm-sub-tabs-row">
                                 <div class="afm-sub-tab active" data-target="grid-user"><i class="fa-solid fa-user"></i> User</div>
                                 <div class="afm-sub-tab" data-target="grid-char"><i class="fa-solid fa-robot"></i> Char</div>
@@ -1799,6 +1932,7 @@
                         </div>
 
                         <!-- Panel 2: 设置视图 -->
+                        <div class="nsk-panel ${openImageTab ? 'active' : ''}" id="view-theme-images"></div>
                         <div class="nsk-panel" id="view-settings">
                             ${createSettingsHTML(currentData)}
                         </div>
@@ -1987,6 +2121,8 @@
             $popup.find('.nsk-panel').removeClass('active');
             $popup.find('#' + target).addClass('active');
             if (target === 'view-presets') renderPresets();
+            if (target === 'view-theme-images') renderThemeImages();
+            if (target === 'view-frames' && clearThemeImageReplacement()) onThemeImageRestored();
         });
 
         // ===========================
@@ -2046,6 +2182,82 @@
             refreshControls();
         };
 
+        let selectedThemeImage = themeImageReplacement?.original || null;
+        let selectedThemeFrame = themeImageReplacement?.replacement || null;
+        let themeImageUrls = [];
+        let themeImageFrames = [];
+
+        function renderThemeImages() {
+            const { images, unreadable } = getThemeImageCatalog();
+            themeImageUrls = [...images.keys()];
+            themeImageFrames = [...new Map([...currentData.userFrames, ...currentData.charFrames]
+                .filter(frame => normalizeImageUrl(frame.src, document.baseURI))
+                .map(frame => [frame.src, frame])).values()];
+            if (!images.has(selectedThemeImage)) selectedThemeImage = null;
+            const frameIndex = themeImageFrames.findIndex(frame => normalizeImageUrl(frame.src, document.baseURI) === selectedThemeFrame);
+            const frame = themeImageFrames[frameIndex];
+            const $view = $popup.find('#view-theme-images');
+            $view.html(`
+                <div class="afm-settings-container">
+                    <div class="afm-setting-group">
+                        <div class="afm-setting-header">选择美化里要被换掉的图片</div>
+                        ${unreadable ? '<p>部分外部样式表无法读取，列表仅显示可访问的图片。</p>' : ''}
+                        ${themeImageUrls.length ? `<div class="afm-theme-image-grid">${themeImageUrls.map((url, index) => {
+                            const name = /^data:|^blob:/i.test(url) ? `图片 ${index + 1}` : new URL(url).pathname.split('/').pop() || `图片 ${index + 1}`;
+                            const label = escapeHTML(name);
+                            return `<button type="button" class="afm-theme-image-choice" data-index="${index}" aria-pressed="${selectedThemeImage === url}" title="${label}"><img src="${escapeHTML(url)}" alt="" loading="lazy"><span>${label}</span></button>`;
+                        }).join('')}</div>` : '<p>当前美化没有可读取的图片。</p>'}
+                    </div>
+                    <div class="afm-setting-group">
+                        <label class="afm-setting-header" for="afm-theme-frame">选择替换用的头像框</label>
+                        <div class="afm-theme-frame-controls">
+                            <select class="afm-select" id="afm-theme-frame" ${themeImageFrames.length ? '' : 'disabled'}>
+                                <option value="">${themeImageFrames.length ? '请选择头像框' : '先在「按类名」页导入头像框'}</option>
+                                ${themeImageFrames.map((item, index) => `<option value="${index}" ${frameIndex === index ? 'selected' : ''}>${escapeHTML(item.name)}</option>`).join('')}
+                            </select>
+                            <img class="afm-theme-frame-preview" alt="" ${frame ? `src="${escapeHTML(frame.src)}"` : 'hidden'}>
+                        </div>
+                        <div class="afm-backup-actions">
+                            <button type="button" class="afm-backup-btn primary" id="afm-theme-image-apply" ${selectedThemeImage && frame ? '' : 'disabled'}>临时替换</button>
+                            <button type="button" class="afm-backup-btn" id="afm-theme-image-reset" ${themeImageReplacement ? '' : 'disabled'}>恢复原图</button>
+                        </div>
+                        <p aria-live="polite">${themeImageReplacement ? '临时替换已生效。' : ''}切换美化或停用扩展会恢复原图。</p>
+                    </div>
+                </div>`);
+        }
+
+        $popup.on('click', '.afm-theme-image-choice', function() {
+            selectedThemeImage = themeImageUrls[Number(this.dataset.index)];
+            $(this).attr('aria-pressed', 'true').siblings().attr('aria-pressed', 'false');
+            $popup.find('#afm-theme-image-apply').prop('disabled', !selectedThemeFrame);
+        });
+        $popup.on('change', '#afm-theme-frame', function() {
+            const frame = this.value === '' ? null : themeImageFrames[Number(this.value)];
+            selectedThemeFrame = normalizeImageUrl(frame?.src, document.baseURI);
+            $popup.find('.afm-theme-frame-preview').attr('src', selectedThemeFrame).prop('hidden', !frame);
+            $popup.find('#afm-theme-image-apply').prop('disabled', !selectedThemeImage || !frame);
+        });
+        $popup.on('click', '#afm-theme-image-apply', () => {
+            const original = selectedThemeImage;
+            const replacement = normalizeImageUrl(selectedThemeFrame, document.baseURI);
+            if (!original || !replacement) return;
+            clearThemeImageReplacement();
+            const declarations = getThemeImageCatalog().images.get(original);
+            if (!declarations || original === replacement || !replaceThemeImage(original, replacement, declarations)) {
+                if (window.toastr) toastr.warning('未能替换，请选择美化中的原图和不同的头像框。');
+            }
+            renderThemeImages();
+        });
+        $popup.on('click', '#afm-theme-image-reset', () => {
+            clearThemeImageReplacement();
+            renderThemeImages();
+        });
+        const onThemeImageRestored = () => {
+            selectedThemeImage = null;
+            if ($popup.find('#view-theme-images').hasClass('active')) renderThemeImages();
+        };
+        window.addEventListener('afm-theme-image-restored', onThemeImageRestored, { signal: panelAbortController.signal });
+
         const renderSettings = () => {
             $popup.find('#view-settings').html(createSettingsHTML(currentData));
             bindSettingsEvents(); 
@@ -2096,6 +2308,7 @@
                         if (item.themeId === preset.themeId) item.isActive = false;
                     });
                     await DataManager.save(currentData);
+                    clearThemeImageReplacement();
                     await applyInjectedCSS(currentData);
                     refreshAllConfigurationViews();
                     if (window.toastr) toastr.success('已恢复头像框默认状态');
@@ -2112,6 +2325,7 @@
                     if (item.themeId === preset.themeId) item.isActive = item.id === preset.id;
                 });
                 await DataManager.save(currentData);
+                clearThemeImageReplacement();
                 await applyInjectedCSS(currentData);
                 refreshAllConfigurationViews();
                 if (window.toastr) toastr.success(`已切换为预设“${preset.name}”`);
@@ -2169,6 +2383,7 @@
         }
 
         await refreshGrids();
+        if (openImageTab) renderThemeImages();
         bindPresetEvents();
         themeBindingAppliedHandler = async event => {
             currentData = await DataManager.load();
@@ -2177,8 +2392,9 @@
             renderRoleGrid(getActiveRole());
             renderSettings();
             renderPresets();
+            onThemeImageRestored();
         };
-        window.addEventListener('afm-theme-binding-applied', themeBindingAppliedHandler);
+        window.addEventListener('afm-theme-binding-applied', themeBindingAppliedHandler, { signal: panelAbortController.signal });
 
         // 退出多选模式
         const exitMultiMode = () => {
@@ -2390,6 +2606,7 @@
             if (isUser) currentData.activeUserSrc = imgSrc;
             else currentData.activeCharSrc = imgSrc;
             await DataManager.save(currentData);
+            clearThemeImageReplacement();
             await applyInjectedCSS(currentData);
             if (window.toastr) toastr.success(`已更换${isUser ? 'user' : 'char'}头像框为${frameName}`);
         });
@@ -2823,6 +3040,8 @@
         if (window.__afmThemeBindingWatcherTimer) clearInterval(window.__afmThemeBindingWatcherTimer);
         if (window.__afmThemeBindingDebounceTimer) clearTimeout(window.__afmThemeBindingDebounceTimer);
         $('#themes, #theme').removeData('afm-theme-watcher-bound').off('change.afmThemeBinding');
+        clearThemeImageReplacement();
+        $('.nsk-overlay .nsk-close').trigger('click');
         $('.nsk-overlay').remove();
         $(`#${MENU_BTN_ID}`).remove();
         $(`#${STYLE_ID}`).remove();
@@ -2830,3 +3049,9 @@
     };
 
 })();
+
+function disableAvatarFrameManager() {
+    window.__afmHotCleanup?.();
+}
+
+export { disableAvatarFrameManager };
